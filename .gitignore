@@ -2,5 +2,5 @@ build/
 *.o
 *.out
 *.exe
-mock_sender
-reciever
+/mock_sender
+/reciever

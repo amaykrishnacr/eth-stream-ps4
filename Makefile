@@ -1,0 +1,14 @@
+CC = gcc
+CFLAGS = -std=c17 -Wall -Wextra -Iinclude
+SDL_FLAGS = $(shell sdl2-config --cflags --libs)
+
+all: mock_sender receiver
+
+mock_sender: src/mock_sender/mock_sender.c include/protocol.h
+	$(CC) $(CFLAGS) src/mock_sender/mock_sender.c -o mock_sender
+
+receiver: src/receiver/receiver.c include/protocol.h
+	$(CC) $(CFLAGS) src/receiver/receiver.c -o receiver $(SDL_FLAGS)
+
+clean:
+	rm -f mock_sender receiver
