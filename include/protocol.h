@@ -1,4 +1,8 @@
 #pragma once
+#define FRAME_WIDTH 640
+#define FRAME_HEIGHT 360
+#define BYTES_PER_PIXEL 4
+#define FRAME_SIZE (FRAME_WIDTH * FRAME_HEIGHT * BYTES_PER_PIXEL)
 #include <stdint.h>
 
 #define MAX_PAYLOAD_SIZE 1400

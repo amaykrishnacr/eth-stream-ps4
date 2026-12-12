@@ -31,12 +31,29 @@ int main(){
     return 1;
   }
 
-  bool running = true;
-  SDL_Event event;
+  SDL_Renderer  *renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
+  SDL_Texture *texture = SDL_CreateTexture(
+    renderer,
+    SDL_PIXELFORMAT_ARGB8888,
+    SDL_TEXTUREACCESS_STREAMING,
+    FRAME_WIDTH,
+    FRAME_HEIGHT
+  );
+
+  if(!renderer || !texture){
+    fprintf(stderr, "SDL Error: %s\n", SDL_GetError());
+    if(texture) SDL_DestroyTexture(texture);
+    if(renderer) SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+    return 1;
+  }
 
   int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
   if(sockfd < 0){
     perror("socket");
+    SDL_DestroyTexture(texture);
+    SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
     SDL_Quit();
     return 1;
@@ -53,21 +70,35 @@ int main(){
   if(bind(sockfd, (struct sockaddr *)&addr, sizeof(addr)) < 0){
     perror("bind");
     close(sockfd);
+    SDL_DestroyTexture(texture);
+    SDL_DestroyRenderer(renderer);
     SDL_DestroyWindow(window);
     SDL_Quit();
     return 1;
   }
-  
+
+  bool running = true;
+  SDL_Event event;  
+  uint8_t frame_buffer[FRAME_SIZE] = {0};
+
   while(running){
     while(SDL_PollEvent(&event)){
       if(event.type == SDL_QUIT){
         running = false;
       }
     }
-    struct VideoPacketHeader hdr;
-    ssize_t bytes = recvfrom(sockfd, &hdr, sizeof(hdr), 0, NULL, NULL);
+    struct VideoPacket pkt;
+    ssize_t bytes = recvfrom(sockfd, &pkt, sizeof(pkt), 0, NULL, NULL);
     if(bytes > 0){
-      fprintf(stdout, "Received frame %u (%zd bytes)\n", hdr.frame_id, bytes);
+      size_t offset = (size_t)pkt.header.chunk_id * MAX_PAYLOAD_SIZE;
+      if(pkt.header.payload_size <= MAX_PAYLOAD_SIZE && offset + pkt.header.payload_size <= FRAME_SIZE){
+        memcpy(frame_buffer + offset, pkt.data, pkt.header.payload_size);
+      }
+      if(pkt.header.chunk_id == pkt.header.total_chunks - 1){
+        SDL_UpdateTexture(texture, NULL, frame_buffer, FRAME_WIDTH * BYTES_PER_PIXEL);
+        SDL_RenderCopy(renderer, texture, NULL, NULL);
+        SDL_RenderPresent(renderer);
+      }
     }
     else if(bytes < 0){
       if(errno != EAGAIN && errno != EWOULDBLOCK){
@@ -75,7 +106,8 @@ int main(){
       }
     }
   }
-
+  SDL_DestroyTexture(texture);
+  SDL_DestroyRenderer(renderer);
   SDL_DestroyWindow(window);
   SDL_Quit();
   close(sockfd);
