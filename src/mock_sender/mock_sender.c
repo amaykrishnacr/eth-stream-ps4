@@ -8,50 +8,86 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <time.h>
+#include <stdlib.h>
 #include "protocol.h"
 
-int main(){
+int main(int argc, char *argv[]){
+  const char *dest_ip = DEFAULT_IP;
+  int port = DEFAULT_PORT;
+  int width = DEFAULT_WIDTH;
+  int height = DEFAULT_HEIGHT;
+  int target_fps = DEFAULT_FPS;
+
+  int opt;
+  while((opt = getopt(argc,argv,"i:p:w:h:f:")) != -1){
+    switch(opt){
+      case 'i' : dest_ip = optarg; break;
+      case 'p' : port = atoi(optarg); break;
+      case 'w' : width = atoi(optarg); break;
+      case 'h' : height = atoi(optarg); break;
+      case 'f' : target_fps = atoi(optarg); break;
+      default:
+      fprintf(stderr, "Usage: %s [-i ip] [-p port] [-w width] [-h height] [-f fps]\n", argv[0]);
+      return 1;
+    }
+  }
+
+  if(width <= 0 || width > MAX_FRAME_WIDTH || height <= 0 || height > MAX_FRAME_HEIGHT || target_fps <= 0 || target_fps > 240 || port <= 0 || port > 65535){
+    fprintf(stderr, "Invalid arguments: max resolution %dx%d, FPS 1-240, port 1-65535\n", MAX_FRAME_WIDTH, MAX_FRAME_HEIGHT);
+    return 1;
+  }
+
   int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
   if(sockfd < 0){
     perror("socket");
     return 1;
   }
 
-  struct sockaddr_in dest_addr;
-  memset(&dest_addr, 0, sizeof(dest_addr)); //wipes every byte to zero
-
+  struct sockaddr_in dest_addr = {0};
   dest_addr.sin_family = AF_INET;
-  dest_addr.sin_port = htons(9000);
-  inet_pton(AF_INET, "127.0.0.1", &dest_addr.sin_addr);
+  dest_addr.sin_port = htons((uint16_t)port);
+  if(inet_pton(AF_INET, dest_ip, &dest_addr.sin_addr) <= 0){
+    fprintf(stderr, "Invalid IP address: %s\n", dest_ip);
+    close(sockfd);
+    return 1;
+  }
 
   uint32_t frame_id = 0;
-
-  uint32_t pixels[FRAME_WIDTH * FRAME_HEIGHT];
-  uint16_t total_chunks = (FRAME_SIZE + MAX_PAYLOAD_SIZE - 1) / MAX_PAYLOAD_SIZE;
+  size_t frame_size = (size_t)width * (size_t)height * BYTES_PER_PIXEL;
+  uint32_t *pixels = malloc(frame_size);
+  if(!pixels){
+    perror("malloc");
+    close(sockfd);
+    return 1;
+  }
+  uint16_t total_chunks = (uint16_t)((frame_size + MAX_PAYLOAD_SIZE - 1) / MAX_PAYLOAD_SIZE);
   uint8_t *raw_bytes = (uint8_t *)pixels;
 
   while(true){
     struct timespec start, end;
     clock_gettime(CLOCK_MONOTONIC, &start);
 
-    for(int y = 0; y < FRAME_HEIGHT; y++){
-      for(int x = 0; x < FRAME_WIDTH; x++){
+    for(int y = 0; y < height; y++){
+      for(int x = 0; x < width; x++){
         uint8_t r = (uint8_t)(x + frame_id * 4);
         uint8_t g = (uint8_t)(y + frame_id * 2);
         uint8_t b = 128;
-        pixels[y * FRAME_WIDTH + x] = (0xFFu << 24) | (r << 16) | (g << 8) | b;
+        pixels[y * width + x] = (0xFFu << 24) | (r << 16) | (g << 8) | b;
       }
     }
     
     for(uint16_t chunk = 0; chunk < total_chunks; chunk++){
       size_t offset = (size_t)chunk * MAX_PAYLOAD_SIZE;
-      uint16_t payload_size = (FRAME_SIZE - offset > MAX_PAYLOAD_SIZE) ? MAX_PAYLOAD_SIZE : (uint16_t)(FRAME_SIZE - offset);
+      uint16_t payload_size = (frame_size - offset > MAX_PAYLOAD_SIZE) ? MAX_PAYLOAD_SIZE : (uint16_t)(frame_size - offset);
 
       struct VideoPacket pkt;
       pkt.header.frame_id = frame_id;
       pkt.header.chunk_id = chunk;
       pkt.header.total_chunks = total_chunks;
       pkt.header.payload_size = payload_size;
+      pkt.header.width = (uint16_t)width;
+      pkt.header.height = (uint16_t)height;
+
       memcpy(pkt.data, raw_bytes + offset, payload_size);
 
       sendto(sockfd, &pkt, sizeof(pkt.header) + payload_size, 0, (struct sockaddr *)&dest_addr, sizeof(dest_addr));
@@ -63,7 +99,7 @@ int main(){
     }
     clock_gettime(CLOCK_MONOTONIC, &end);
     long elapsed_ns = (end.tv_sec - start.tv_sec) * 1000000000L + (end.tv_nsec - start.tv_nsec);
-    long target_ns = 1000000000L / 60;
+    long target_ns = 1000000000L / target_fps;
     if(elapsed_ns < target_ns){
       struct timespec req = { .tv_sec = 0, .tv_nsec = target_ns - elapsed_ns };
       nanosleep(&req, NULL);
@@ -72,6 +108,7 @@ int main(){
     frame_id++;
   }
   
+  free(pixels);
   close(sockfd);
   return 0;
 }
