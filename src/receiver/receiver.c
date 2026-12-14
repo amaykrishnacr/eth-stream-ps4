@@ -59,8 +59,11 @@ int main(){
     return 1;
   }
 
-  struct timeval tv = { .tv_sec = 0, .tv_usec = 10000}; //10000 us = 10ms
+  struct timeval tv = { .tv_sec = 0, .tv_usec = 2000}; //2000 us = 2ms
   setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+  int rcvbuf_size = 4 * 1024 * 1024; // 4MB
+  setsockopt(sockfd, SOL_SOCKET, SO_RCVBUF, &rcvbuf_size, sizeof(rcvbuf_size));
 
   struct sockaddr_in addr = {0};
   addr.sin_family = AF_INET;
@@ -81,29 +84,90 @@ int main(){
   SDL_Event event;  
   uint8_t frame_buffer[FRAME_SIZE] = {0};
 
+  bool has_frame = false;
+  uint32_t current_frame_id = 0;
+  uint16_t chunks_received = 0;
+
+  Uint32 last_stat_time = SDL_GetTicks();
+  uint32_t frames_rendered = 0;
+  uint64_t bytes_received = 0;
+  uint64_t packets_received = 0;
+  uint64_t packets_dropped = 0;
+
   while(running){
     while(SDL_PollEvent(&event)){
       if(event.type == SDL_QUIT){
         running = false;
       }
     }
-    struct VideoPacket pkt;
-    ssize_t bytes = recvfrom(sockfd, &pkt, sizeof(pkt), 0, NULL, NULL);
-    if(bytes > 0){
-      size_t offset = (size_t)pkt.header.chunk_id * MAX_PAYLOAD_SIZE;
-      if(pkt.header.payload_size <= MAX_PAYLOAD_SIZE && offset + pkt.header.payload_size <= FRAME_SIZE){
-        memcpy(frame_buffer + offset, pkt.data, pkt.header.payload_size);
+
+    while(running){
+      struct VideoPacket pkt;
+      ssize_t bytes = recvfrom(sockfd, &pkt, sizeof(pkt), 0, NULL, NULL);
+
+      if(bytes > 0){
+        bytes_received += (uint64_t)bytes;
+        packets_received++;
+
+        uint32_t pkt_frame = pkt.header.frame_id;
+        uint16_t total_chunks = pkt.header.total_chunks;
+
+        //Detect a new frame or a sender restart (where frame_id resets back to 0)
+        bool is_sender_restart = has_frame && (current_frame_id > pkt_frame) && (current_frame_id - pkt_frame > 60);
+        if(!has_frame || pkt_frame > current_frame_id || is_sender_restart){
+          if(has_frame && chunks_received < total_chunks){
+            packets_dropped += (uint64_t)(total_chunks - chunks_received);
+          }
+          current_frame_id = pkt_frame;
+          chunks_received = 0;
+          has_frame = true;
+        }
+
+        //copy chunk if it belongs to the frame we are currently building
+        if(pkt_frame == current_frame_id) {
+          size_t offset = (size_t)pkt.header.chunk_id * MAX_PAYLOAD_SIZE;
+          if(pkt.header.payload_size <= MAX_PAYLOAD_SIZE && offset + pkt.header.payload_size <= FRAME_SIZE){
+            memcpy(frame_buffer + offset, pkt.data, pkt.header.payload_size);
+            chunks_received++;
+          }
+
+          //render the completed frame, then break out so SDL_PollEvent stays responsive
+          if(chunks_received == total_chunks){
+            SDL_UpdateTexture(texture, NULL, frame_buffer, FRAME_WIDTH * BYTES_PER_PIXEL);
+            SDL_RenderCopy(renderer, texture, NULL, NULL);
+            SDL_RenderPresent(renderer);
+            frames_rendered++;
+            has_frame = false;
+            break;
+          }
+        }
       }
-      if(pkt.header.chunk_id == pkt.header.total_chunks - 1){
-        SDL_UpdateTexture(texture, NULL, frame_buffer, FRAME_WIDTH * BYTES_PER_PIXEL);
-        SDL_RenderCopy(renderer, texture, NULL, NULL);
-        SDL_RenderPresent(renderer);
+      else{
+        if(bytes < 0 && errno != EAGAIN && errno != EWOULDBLOCK){
+          perror("recvfrom");
+        }
+        break;
       }
     }
-    else if(bytes < 0){
-      if(errno != EAGAIN && errno != EWOULDBLOCK){
-        perror("recvfrom");
-      }
+
+    Uint32 now = SDL_GetTicks();
+    if(now - last_stat_time >= 1000){
+      double elapsed_sec = (now - last_stat_time) / 1000.0;
+      double fps = frames_rendered / elapsed_sec;
+      double mbps = (bytes_received * 8.0) / (elapsed_sec * 1000000.0);
+
+      uint64_t total_expected = packets_received + packets_dropped;
+      double loss_pct = (total_expected > 0) ? (100.0 * packets_dropped / total_expected) : 0.0;
+
+      char title[128];
+      snprintf(title, sizeof(title),"eth-stream Receiver | %.1f FPS | %.1f Mbps | Loss: %.2f%%",fps,mbps,loss_pct);
+      SDL_SetWindowTitle(window,title);
+
+      frames_rendered = 0;
+      bytes_received = 0;
+      packets_received = 0;
+      packets_dropped = 0;
+      last_stat_time = now;
     }
   }
   SDL_DestroyTexture(texture);
