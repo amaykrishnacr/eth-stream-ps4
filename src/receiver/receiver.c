@@ -12,6 +12,12 @@
 #include "protocol.h"
 
 
+static void render_frame(SDL_Renderer *renderer, SDL_Texture *texture, const uint8_t *buffer, uint16_t width, uint32_t *frames_rendered){
+  SDL_UpdateTexture(texture, NULL, buffer, width * BYTES_PER_PIXEL);
+  SDL_RenderCopy(renderer, texture, NULL, NULL);
+  SDL_RenderPresent(renderer);
+  (*frames_rendered)++;
+}
 
 int main(int argc, char *argv[]){
   int port = DEFAULT_PORT;
@@ -49,6 +55,10 @@ int main(int argc, char *argv[]){
   }
 
   SDL_Renderer  *renderer = SDL_CreateRenderer(window, -1, SDL_RENDERER_ACCELERATED);
+  if(!renderer){
+    perror(SDL_GetError());
+    return 1;
+  }
   SDL_Texture *texture = SDL_CreateTexture(
     renderer,
     SDL_PIXELFORMAT_ARGB8888,
@@ -114,8 +124,10 @@ int main(int argc, char *argv[]){
     return 1;
   }
 
-  bool has_frame = false;
+  bool tracking_frame = false;
+  bool frame_rendered = false;
   uint32_t current_frame_id = 0;
+  uint16_t current_total_chunks = 0;
   uint16_t chunks_received = 0;
 
   Uint32 last_stat_time = SDL_GetTicks();
@@ -136,14 +148,17 @@ int main(int argc, char *argv[]){
       ssize_t bytes = recvfrom(sockfd, &pkt, sizeof(pkt), 0, NULL, NULL);
 
       if(bytes > 0){
-        bytes_received += (uint64_t)bytes;
-        packets_received++;
-
-        uint16_t pkt_w = pkt.header.width;
-        uint16_t pkt_h = pkt.header.height;
-        if(pkt_w == 0 || pkt_w > MAX_FRAME_WIDTH || pkt_h == 0 || pkt_h > MAX_FRAME_HEIGHT){
+        if((size_t)bytes < sizeof(pkt.header)){
           continue;
         }
+        uint16_t pkt_w = pkt.header.width;
+        uint16_t pkt_h = pkt.header.height;
+        uint16_t total_chunks = pkt.header.total_chunks;
+        if(pkt_w == 0 || pkt_w > MAX_FRAME_WIDTH || pkt_h == 0 || pkt_h > MAX_FRAME_HEIGHT || total_chunks == 0 || pkt.header.payload_size > MAX_PAYLOAD_SIZE || sizeof(pkt.header) + pkt.header.payload_size > (size_t)bytes){
+          continue;
+        }
+        bytes_received += (uint64_t)bytes;
+        packets_received++;
 
         if(pkt_w != active_width || pkt_h != active_height){
           size_t new_size = (size_t)pkt_w * pkt_h * BYTES_PER_PIXEL;
@@ -158,7 +173,9 @@ int main(int argc, char *argv[]){
             active_height = pkt_h;
             active_frame_size = new_size;
             SDL_SetWindowSize(window, active_width, active_height);
-            has_frame = false;
+            tracking_frame = false;
+            frame_rendered = false;
+            current_total_chunks = 0;
           }
           else{
             free(new_buf);
@@ -168,20 +185,34 @@ int main(int argc, char *argv[]){
         }
 
         uint32_t pkt_frame = pkt.header.frame_id;
-        uint16_t total_chunks = pkt.header.total_chunks;
+        bool should_break = false;
 
         //Detect a new frame or a sender restart (where frame_id resets back to 0)
-        bool is_sender_restart = has_frame && (current_frame_id > pkt_frame) && (current_frame_id - pkt_frame > 60);
-        if(!has_frame || pkt_frame > current_frame_id || is_sender_restart){
-          if(has_frame && chunks_received < total_chunks){
-            packets_dropped += (uint64_t)(total_chunks - chunks_received);
+        bool is_sender_restart = tracking_frame && (current_frame_id > pkt_frame) && (current_frame_id - pkt_frame > 5);
+        if(!tracking_frame || pkt_frame > current_frame_id || is_sender_restart){
+          if(tracking_frame && current_total_chunks > 0){
+            if(chunks_received < current_total_chunks){
+              packets_dropped += (uint64_t)(current_total_chunks - chunks_received);
+            }
+            if(!is_sender_restart && pkt_frame > current_frame_id + 1){
+              packets_dropped += (uint64_t)(pkt_frame - current_frame_id - 1) * current_total_chunks;
+            }
+            double completion = (100.0 * chunks_received) / current_total_chunks;
+            if(!frame_rendered && completion >= MIN_COMPLETION_PCT){
+              render_frame(renderer, texture, frame_buffer, active_width, &frames_rendered);
+            }
+            if(!frame_rendered){
+              should_break = true;
+            }
           }
           current_frame_id = pkt_frame;
+          current_total_chunks = total_chunks;
           chunks_received = 0;
-          has_frame = true;
+          tracking_frame = true;
+          frame_rendered = false;
         }
 
-        //copy chunk if it belongs to the frame we are currently building
+        //copy chunk into frame buffer if it belongs to the frame we are currently building
         if(pkt_frame == current_frame_id) {
           size_t offset = (size_t)pkt.header.chunk_id * MAX_PAYLOAD_SIZE;
           if(pkt.header.payload_size <= MAX_PAYLOAD_SIZE && offset + pkt.header.payload_size <= active_frame_size){
@@ -189,22 +220,31 @@ int main(int argc, char *argv[]){
             chunks_received++;
           }
 
-          //render the completed frame, then break out so SDL_PollEvent stays responsive
-          if(chunks_received == total_chunks){
-            SDL_UpdateTexture(texture, NULL, frame_buffer, active_width * BYTES_PER_PIXEL);
-            SDL_RenderCopy(renderer, texture, NULL, NULL);
-            SDL_RenderPresent(renderer);
-            frames_rendered++;
-            has_frame = false;
-            break;
+          //render immediately once 100% of chunks arrive
+          if(!frame_rendered && chunks_received == current_total_chunks){
+            render_frame(renderer, texture, frame_buffer, active_width, &frames_rendered);
+            frame_rendered = true;
+            should_break = true;
           }
+        }
+        if(should_break){
+          break;
         }
       }
       else{
         if(bytes < 0 && errno != EAGAIN && errno != EWOULDBLOCK){
           perror("recvfrom");
         }
-        break;
+
+        //Flush an almost complete frame if the socket goes idle (For example, last packet dropped)
+        if(tracking_frame && !frame_rendered && current_total_chunks > 0){
+          double completion = (100.0 * chunks_received) / current_total_chunks;
+          if(completion >= MIN_COMPLETION_PCT){
+            render_frame(renderer, texture, frame_buffer, active_width, &frames_rendered);
+            frame_rendered = true;
+          }
+        }
+      break;
       }
     }
 

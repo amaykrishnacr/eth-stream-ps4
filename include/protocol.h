@@ -15,6 +15,8 @@
 #define MAX_FRAME_WIDTH 1920
 #define MAX_FRAME_HEIGHT 1080
 
+#define MIN_COMPLETION_PCT 95.0
+
 struct __attribute__((packed)) VideoPacketHeader{
   uint32_t frame_id;
   uint16_t chunk_id;

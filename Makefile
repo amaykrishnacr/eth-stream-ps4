@@ -1,6 +1,8 @@
 CC = gcc
-CFLAGS = -std=c17 -Wall -Wextra -Iinclude
+CFLAGS = -std=c17 -Wall -Wextra -Iinclude -O2
 SDL_FLAGS = $(shell sdl2-config --cflags --libs)
+
+.PHONY: all clean
 
 all: mock_sender receiver
 
