@@ -6,8 +6,8 @@ SDL_FLAGS = $(shell sdl2-config --cflags --libs)
 
 all: mock_sender receiver
 
-mock_sender: src/mock_sender/mock_sender.c include/protocol.h
-	$(CC) $(CFLAGS) src/mock_sender/mock_sender.c -o mock_sender
+mock_sender: src/mock_sender/mock_sender.c src/core/sender_core.c include/protocol.h include/frame_source.h include/sender_core.h
+	$(CC) $(CFLAGS) src/mock_sender/mock_sender.c src/core/sender_core.c -o mock_sender
 
 receiver: src/receiver/receiver.c include/protocol.h
 	$(CC) $(CFLAGS) src/receiver/receiver.c -o receiver $(SDL_FLAGS)
