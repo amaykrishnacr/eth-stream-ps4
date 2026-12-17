@@ -1,15 +1,36 @@
 #define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdint.h>
-#include <stdbool.h>
-#include <string.h>
 #include <unistd.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <arpa/inet.h>
-#include <time.h>
 #include <stdlib.h>
 #include "protocol.h"
+#include "frame_source.h"
+#include "sender_core.h"
+
+struct MockSourceCtx{
+  uint16_t width;
+  uint16_t height;
+  uint32_t *pixels;
+};
+
+static int mock_get_frame(void *ctx, uint32_t frame_id, const uint8_t **out_frame){
+  struct MockSourceCtx *m = ctx;
+  for(int y = 0; y < m -> height; y++){
+    for(int x = 0; x < m -> width; x++){
+      uint8_t r = (uint8_t)(x + frame_id * 4);
+      uint8_t g = (uint8_t)(y + frame_id * 2);
+      uint8_t b = 128;
+      m -> pixels[y * m -> width + x] = (0xFFu << 24) | (r << 16) | (g << 8) | b;
+    }
+  }
+  *out_frame = (const uint8_t *)m -> pixels;
+  return FRAME_OK;
+}
+
+static void mock_destroy(void *ctx){
+  struct MockSourceCtx *m = ctx;
+  free(m -> pixels);
+}
 
 int main(int argc, char *argv[]){
   const char *dest_ip = DEFAULT_IP;
@@ -39,93 +60,34 @@ int main(int argc, char *argv[]){
     return 1;
   }
 
-  int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
-  if(sockfd < 0){
-    perror("socket");
-    return 1;
-  }
-
-  struct sockaddr_in dest_addr = {0};
-  dest_addr.sin_family = AF_INET;
-  dest_addr.sin_port = htons((uint16_t)port);
-  if(inet_pton(AF_INET, dest_ip, &dest_addr.sin_addr) <= 0){
-    fprintf(stderr, "Invalid IP address: %s\n", dest_ip);
-    close(sockfd);
-    return 1;
-  }
-
-  uint32_t frame_id = 0;
-  size_t frame_size = (size_t)width * (size_t)height * BYTES_PER_PIXEL;
-  uint32_t *pixels = malloc(frame_size);
-  if(!pixels){
+  struct MockSourceCtx ctx = {
+    .width = (uint16_t)width,
+    .height = (uint16_t)height,
+    .pixels = malloc((size_t)width * (size_t)height * BYTES_PER_PIXEL)
+  };
+  if(!ctx.pixels){
     perror("malloc");
-    close(sockfd);
     return 1;
   }
-  uint16_t total_chunks = (uint16_t)((frame_size + MAX_PAYLOAD_SIZE - 1) / MAX_PAYLOAD_SIZE);
-  uint8_t *raw_bytes = (uint8_t *)pixels;
 
-  srand((unsigned int)time(NULL));
+  struct FrameSource source = {
+    .ctx = &ctx,
+    .width = ctx.width,
+    .height = ctx.height,
+    .get_frame = mock_get_frame,
+    .release_frame = NULL,
+    .destroy = mock_destroy
+  };
+  struct SenderConfig cfg = {
+    .dest_ip = dest_ip,
+    .port = port,
+    .target_fps = target_fps,
+    .drop_pct = drop_pct
+  };
 
-  long target_ns = 1000000000L / target_fps;
-  uint16_t pace_batch = total_chunks / 16;
-  if(pace_batch < 32){
-    pace_batch = 32;
+  int rc = sender_core_run(&cfg, &source);
+  if(source.destroy){
+    source.destroy(source.ctx);
   }
-  uint16_t num_pauses = total_chunks / pace_batch;
-  long pace_ns = (num_pauses > 0) ? (((target_ns / 100L) * 30L) / num_pauses) : 0;
-  if(pace_ns > 150000L){
-    pace_ns = 150000L;
-  }
-
-  while(true){
-    struct timespec start, end;
-    clock_gettime(CLOCK_MONOTONIC, &start);
-
-    for(int y = 0; y < height; y++){
-      for(int x = 0; x < width; x++){
-        uint8_t r = (uint8_t)(x + frame_id * 4);
-        uint8_t g = (uint8_t)(y + frame_id * 2);
-        uint8_t b = 128;
-        pixels[y * width + x] = (0xFFu << 24) | (r << 16) | (g << 8) | b;
-      }
-    }
-    
-    for(uint16_t chunk = 0; chunk < total_chunks; chunk++){
-      size_t offset = (size_t)chunk * MAX_PAYLOAD_SIZE;
-      uint16_t payload_size = (frame_size - offset > MAX_PAYLOAD_SIZE) ? MAX_PAYLOAD_SIZE : (uint16_t)(frame_size - offset);
-
-      struct VideoPacket pkt;
-      pkt.header.frame_id = frame_id;
-      pkt.header.chunk_id = chunk;
-      pkt.header.total_chunks = total_chunks;
-      pkt.header.payload_size = payload_size;
-      pkt.header.width = (uint16_t)width;
-      pkt.header.height = (uint16_t)height;
-
-      memcpy(pkt.data, raw_bytes + offset, payload_size);
-      
-      if(drop_pct == 0 || (rand() % 100) >= drop_pct){
-        sendto(sockfd, &pkt, sizeof(pkt.header) + payload_size, 0, (struct sockaddr *)&dest_addr, sizeof(dest_addr));
-      }
-
-      if(pace_ns > 0 && (chunk + 1) % pace_batch == 0){
-        struct timespec pace = {.tv_sec = 0, .tv_nsec = pace_ns};
-        nanosleep(&pace, NULL);
-      }
-    }
-    clock_gettime(CLOCK_MONOTONIC, &end);
-    long elapsed_ns = (end.tv_sec - start.tv_sec) * 1000000000L + (end.tv_nsec - start.tv_nsec);
-    if(elapsed_ns < target_ns){
-      long rem_ns = target_ns - elapsed_ns;
-      struct timespec req = { .tv_sec = rem_ns / 1000000000L, .tv_nsec = rem_ns % 1000000000L};
-      nanosleep(&req, NULL);
-    }
-
-    frame_id++;
-  }
-  
-  free(pixels);
-  close(sockfd);
-  return 0;
+  return (rc == 0) ? 0 : 1;
 }
