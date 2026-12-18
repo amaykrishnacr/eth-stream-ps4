@@ -3,4 +3,9 @@ build/
 *.out
 *.exe
 /mock_sender
-/reciever
+/receiver
+/pipe_sender
+GEMINI.md
+review.txt
+.vscode/
+
